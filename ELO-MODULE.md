@@ -6,6 +6,27 @@ plan) — this one is OSBase-side: a ladder à la old HLStats, but Elo instead o
 HLStats' proprietary formula, so killing the #1 player is worth more than
 killing #100.
 
+## 2027Q1 (v0.0.567, 2026-12-31) — falling K, the 2400 scale, points distance
+
+Built from `osbase-order-2027Q1.md` (our reply is appended there). Overrides
+the sections below for seasons from 2027Q1:
+
+- **Rules follow the season key**, in `helpers/RatingRules.cs`. 2026Q4 and
+  earlier stay on scale 400 with `k_factor`/`k_factor_provisional`/
+  `start_rating`; those keys do nothing from 2027Q1.
+- **Scale 2400, start 3000**, constants shared with the site. K is
+  `k_provisional` 192 below `provisional_matches`, then `k_settling` 96, then
+  `k_established` 60 from `k_established_from_matches` (1000).
+- **2026Q4 finals are converted when read** by the balancer:
+  `3000 + (rating - 2334) * 6`. Stored rows are never rewritten.
+- **The kill price mixes placement and points distance** by `GAP_WEIGHT`
+  (missing row = 0 = the 2026Q4 formula). `elo_kill_event` gained
+  `attacker_points_at_start`, `victim_points_at_start` and
+  `leader_points_at_start`, NULL before 2027Q1.
+- **Several servers share the database:** the flush adds rating deltas
+  instead of writing the cached value, and `EvictStale()` drops a player's
+  cached numbers at map start and on connect so they are re-read.
+
 ## 2026Q4 (v0.0.558, 2026-09-30) — season on rating, zero-sum rating, the placement formula
 
 Built from `osbase-order-2026Q4.md` (OSWeb's order, the owner's decisions;

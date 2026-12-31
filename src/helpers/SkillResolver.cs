@@ -179,7 +179,7 @@ namespace OSBase.Helpers {
             }
 
             // TryGetBalancingRating, not TryGetRating: after the quarterly reset everyone
-            // stands at 1000 with 0 matches, so this reads last season's final until the
+            // stands at the start rating with 0 matches, so this reads last season's final until the
             // player has cleared EloRating's provisional gate this season (order section 13).
             if (!elo.TryGetBalancingRating(steamId64, out int rating, out int matches, out _) || matches < minRatedMatches) {
                 return rosterMedian;

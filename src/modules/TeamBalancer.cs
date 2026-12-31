@@ -74,7 +74,7 @@ namespace OSBase.Modules {
         // was never being retired. currentRosterMedian/currentRosterSpread are recomputed once
         // per balance pass (RefreshRosterStats) rather than per player-lookup -- cheap either
         // way at CS2 headcounts, but there's no reason to rescan the roster per lookup.
-        private const float FallbackSkill = 1000f; // matches EloRating's start_rating default
+        private const float FallbackSkill = 1000f; // only when nobody on the roster is rated; everyone gets the same number
         private float currentRosterMedian = FallbackSkill;
         private float currentRosterSpread = MIN_ROSTER_SPREAD;
 
@@ -319,7 +319,8 @@ namespace OSBase.Modules {
                 .ToList();
 
             currentRosterMedian = SkillResolver.ComputeRosterMedian(eloRating, userIds, minRatedMatches, FallbackSkill);
-            currentRosterSpread = SkillResolver.ComputeRosterSpread(eloRating, userIds, minRatedMatches, MIN_ROSTER_SPREAD);
+            currentRosterSpread = SkillResolver.ComputeRosterSpread(eloRating, userIds, minRatedMatches,
+                MIN_ROSTER_SPREAD * (float)(RatingScale / RatingRules.LegacyScale));
 
             // The ratio->absolute conversion is a first cut, not verified against real Elo
             // data (none exists yet) -- logging the actual computed thresholds every pass is
@@ -881,13 +882,17 @@ namespace OSBase.Modules {
                 return r;
             }
 
-            double performance = opponentsAverageRating + 400.0 * Math.Log10((ps.kills + 0.5) / (ps.deaths + 0.5));
+            double performance = opponentsAverageRating + RatingScale * Math.Log10((ps.kills + 0.5) / (ps.deaths + 0.5));
             double w = Math.Min(rounds / (double)mapWeightRounds, mapWeightCap);
             return r + w * (performance - r);
         }
 
+        // The scale the ratings read this season are on (2400 from 2027Q1, osbase-order-2027Q1.md
+        // section 2). Last season's finals arrive already converted to it.
+        private static double RatingScale => RatingRules.Scale(SeasonHelper.CurrentSeason());
+
         private static double WinChance(double strongerAverage, double weakerAverage) {
-            return 1.0 / (1.0 + Math.Pow(10.0, -(strongerAverage - weakerAverage) / 400.0));
+            return RatingRules.Expected(strongerAverage, weakerAverage, RatingScale);
         }
 
         private List<(int uid, double strength, bool isT, bool alive)> EloRoster(GameStats gs, TeamStats tStats, TeamStats cStats) {

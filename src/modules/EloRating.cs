@@ -85,6 +85,14 @@ public class EloRating : ModuleBase {
     private int kFactorProvisional = 50;
     private int provisionalMatches = 30;
     private int startRating = 1000;
+
+    // 2027Q1 onwards (osbase-order-2027Q1.md, RatingRules). New key names on purpose: the
+    // deployed elorating.cfg still carries k_factor/k_factor_provisional/start_rating with
+    // old-scale values, and those now only apply to seasons before 2027Q1.
+    private int kProvisional = 192;
+    private int kSettling = 96;
+    private int kEstablished = 60;
+    private int kEstablishedFromMatches = 1000;
     private int topLimit = 10;
     private string adminPermission = "@css/generic";
 
@@ -139,8 +147,9 @@ public class EloRating : ModuleBase {
 
     // Authoritative live cache: mirrors elo_rating for whoever has duelled this session,
     // seeded lazily (once per player) straight from the kill path, kept in sync on every
-    // kill. The DB is a durable mirror of this, not the other way around, while the module
-    // is active.
+    // kill. Several servers share the database, so this is this server's view, not the truth:
+    // the flush adds deltas (never writes the cached value), and a player's entry is dropped
+    // and re-read at map start and when they connect -- see staleIds.
     // decimal, not int -- see the DECIMAL(12,4) comment on ratingTable above. Every duel
     // delta accumulates here at full precision; rounding only happens where a value is
     // about to be displayed (TryGetRating, the leaderboard queries, ShowRankCommand).
@@ -150,9 +159,16 @@ public class EloRating : ModuleBase {
     private readonly Dictionary<(ulong SteamId64, string Season), decimal> liveRating = new();
     private readonly Dictionary<(ulong SteamId64, string Season), int> liveMatches = new();
 
+    // Players whose cached rating/matches/kills/points may have moved on another server.
+    // Dropped by EvictStale() once nothing of theirs is waiting to be written; the next read
+    // then seeds from the database.
+    private readonly HashSet<ulong> staleIds = new();
+
     // Last season's final (rating, matches) per player, read once and cached; null entry =
     // looked up, no row. Only the balancer read path uses it.
-    private readonly Dictionary<ulong, (decimal Rating, int Matches)?> previousSeasonRating = new();
+    // Keyed by the season it was read FOR: a process that stays up across a quarter boundary
+    // must not keep serving the quarter before last.
+    private readonly Dictionary<(ulong SteamId64, string Season), (decimal Rating, int Matches)?> previousSeasonRating = new();
 
     // The attacker's kills this season BEFORE the current one -- the "värnplikt" counter
     // (PointsFormula.WarmupKills). Seeded once per (player, season) from elo_kill_event rows
@@ -165,8 +181,10 @@ public class EloRating : ModuleBase {
     // vid mappstart, inte live"). Standard competition ranking (1, 2, 2, 4); a player without
     // a row this season stands at boardSize + 1. Refreshed asynchronously; until the first
     // snapshot has landed on a fresh load, boardSize is 0 and Base() degrades to EVEN.
-    private readonly Dictionary<ulong, int> placeAtMapStart = new();
+    // Points come from the same snapshot (2027Q1 order section 3).
+    private readonly Dictionary<ulong, (int Place, decimal Points)> boardAtMapStart = new();
     private int boardSizeAtMapStart;
+    private decimal leaderPointsAtMapStart;
     private string placementSeason = "";
 
     // Round-scoped ledger mirror for DamageReport's per-round points (order section 8):
@@ -256,6 +274,9 @@ public class EloRating : ModuleBase {
         public int AttackerPlace { get; init; }
         public int VictimPlace { get; init; }
         public int BoardSize { get; init; }
+        // 2027Q1: the points the kill was priced against. Null for earlier seasons, where
+        // only the placement counted.
+        public PointsFormula.PointsAtStart? PointsAtStart { get; init; }
         public int RoundNo { get; init; }
         public bool? AttackerInAir { get; init; }
         public bool? AttackerInWater { get; init; }
@@ -294,7 +315,7 @@ public class EloRating : ModuleBase {
 
     private sealed class PendingRating {
         public string Name { get; set; } = "Unknown";
-        public decimal Rating { get; set; }
+        public decimal RatingDelta { get; set; }
         public int MatchesDelta { get; set; }
     }
 
@@ -338,9 +359,11 @@ public class EloRating : ModuleBase {
         liveMatches.Clear();
         liveKills.Clear();
         livePoints.Clear();
+        staleIds.Clear();
         previousSeasonRating.Clear();
-        placeAtMapStart.Clear();
+        boardAtMapStart.Clear();
         boardSizeAtMapStart = 0;
+        leaderPointsAtMapStart = 0m;
         placementSeason = "";
         roundKillPoints.Clear();
         roundBonusPoints.Clear();
@@ -369,6 +392,7 @@ public class EloRating : ModuleBase {
     protected override void RegisterHandlers() {
         osbase?.SubscribeToEvent<EventRoundStart>(OnRoundStart);
         osbase?.SubscribeToEvent<EventPlayerDeath>(OnPlayerDeath);
+        osbase?.SubscribeToEvent<EventPlayerConnectFull>(OnPlayerConnectFull);
         osbase?.SubscribeToEvent<EventRoundEnd>(OnRoundEnd);
         osbase?.SubscribeToEvent<EventPlayerChat>(OnPlayerChat);
         osbase?.SubscribeToEvent<EventItemEquip>(OnItemEquip);
@@ -388,6 +412,7 @@ public class EloRating : ModuleBase {
     protected override void UnregisterHandlers() {
         osbase?.UnsubscribeFromEvent<EventRoundStart>(OnRoundStart);
         osbase?.UnsubscribeFromEvent<EventPlayerDeath>(OnPlayerDeath);
+        osbase?.UnsubscribeFromEvent<EventPlayerConnectFull>(OnPlayerConnectFull);
         osbase?.UnsubscribeFromEvent<EventRoundEnd>(OnRoundEnd);
         osbase?.UnsubscribeFromEvent<EventPlayerChat>(OnPlayerChat);
         osbase?.UnsubscribeFromEvent<EventItemEquip>(OnItemEquip);
@@ -522,9 +547,17 @@ public class EloRating : ModuleBase {
             "rank_command \"!elorank\"\n" +
             "top_command \"!elotop\"\n" +
             "min_players 4\n" +
+            "// K by the player's own matches this season, on the 2400 scale (2027Q1 onwards,\n" +
+            "// everyone starts at 3000): k_provisional below provisional_matches, then\n" +
+            "// k_settling, then k_established from k_established_from_matches.\n" +
+            "provisional_matches 30\n" +
+            "k_provisional 192\n" +
+            "k_settling 96\n" +
+            "k_established 60\n" +
+            "k_established_from_matches 1000\n" +
+            "// Old 400 scale, seasons up to and including 2026Q4 only.\n" +
             "k_factor 32\n" +
             "k_factor_provisional 50\n" +
-            "provisional_matches 30\n" +
             "start_rating 1000\n" +
             "top_limit 10\n" +
             "// Teamkill/suicide POINTS penalties. 0 = off (2026Q4 default: a suicide costs\n" +
@@ -559,6 +592,10 @@ public class EloRating : ModuleBase {
         kFactorProvisional = 50;
         provisionalMatches = 30;
         startRating = 1000;
+        kProvisional = 192;
+        kSettling = 96;
+        kEstablished = 60;
+        kEstablishedFromMatches = 1000;
         topLimit = 10;
         teamkillPointsPenalty = 0;
         suicidePointsPenalty = 0;
@@ -612,6 +649,18 @@ public class EloRating : ModuleBase {
                 case "start_rating":
                     startRating = ParseInt(value, 1000, 0, 5000);
                     break;
+                case "k_provisional":
+                    kProvisional = ParseInt(value, 192, 1, 1200);
+                    break;
+                case "k_settling":
+                    kSettling = ParseInt(value, 96, 1, 1200);
+                    break;
+                case "k_established":
+                    kEstablished = ParseInt(value, 60, 1, 1200);
+                    break;
+                case "k_established_from_matches":
+                    kEstablishedFromMatches = ParseInt(value, 1000, 0, 1000000);
+                    break;
                 case "top_limit":
                     topLimit = ParseInt(value, 10, 1, 50);
                     break;
@@ -649,6 +698,11 @@ public class EloRating : ModuleBase {
         if (string.IsNullOrWhiteSpace(host)) {
             Console.WriteLine($"[WARN] OSBase[{ModuleName}]: host is empty -- no tournament_match row can ever match this server, module will stay inert until it's set.");
         }
+
+        // One line that answers "which rules is this server on" from the log alone.
+        Console.WriteLine($"[INFO] OSBase[{ModuleName}]: provisional_matches={provisionalMatches}. " +
+            $"From 2027Q1: start={RatingRules.StretchedStart:0} scale={RatingRules.StretchedScale:0} K={kProvisional}/{kSettling}/{kEstablished} (established from {kEstablishedFromMatches} matches). " +
+            $"Up to 2026Q4: start={startRating} scale={RatingRules.LegacyScale:0} K={kFactorProvisional}/{kFactor}. Current season: {CurrentSeason()}.");
 
         // Both of these being empty is the single most likely reason "the weights are not
         // applied" (order section 5) -- say so at load, not only when a kill prices wrong.
@@ -768,6 +822,9 @@ public class EloRating : ModuleBase {
             round_no               INT NULL,
             attacker_in_air        TINYINT(1) NULL,
             attacker_in_water      TINYINT(1) NULL,
+            attacker_points_at_start DECIMAL(12,2) NULL,
+            victim_points_at_start DECIMAL(12,2) NULL,
+            leader_points_at_start DECIMAL(12,2) NULL,
             PRIMARY KEY (id),
             INDEX idx_elo_kill_event (match_id, stamp),
             INDEX idx_elo_kill_event_attacker (attackerid64, stamp)
@@ -817,6 +874,10 @@ public class EloRating : ModuleBase {
             EnsureColumn(KillEventTable, "round_no", "INT NULL");
             EnsureColumn(KillEventTable, "attacker_in_air", "TINYINT(1) NULL");
             EnsureColumn(KillEventTable, "attacker_in_water", "TINYINT(1) NULL");
+            // 2027Q1 order section 3. NULL on every row from an earlier season.
+            EnsureColumn(KillEventTable, "attacker_points_at_start", "DECIMAL(12,2) NULL");
+            EnsureColumn(KillEventTable, "victim_points_at_start", "DECIMAL(12,2) NULL");
+            EnsureColumn(KillEventTable, "leader_points_at_start", "DECIMAL(12,2) NULL");
             EnsureIndex(KillEventTable, "idx_elo_kill_event_attacker", "(attackerid64, stamp)");
             EnsureColumn(BonusEventTable, "round_no", "INT NULL");
 
@@ -1150,18 +1211,20 @@ public class EloRating : ModuleBase {
                     return;
                 }
 
-                foreach (var name in PointsFormula.Defaults.Keys) {
-                    if (!values.ContainsKey(name)) {
-                        Console.WriteLine($"[WARN] OSBase[{ModuleName}] points_formula ({source}) has no row for {name} -- using the default {PointsFormula.Defaults[name]}.");
-                    }
-                }
-
                 var next = new PointsFormula(values);
                 bool changed = !formulaLoaded || next.Values.Any(kv => formula.Value(kv.Key) != kv.Value);
                 formula = next;
                 formulaLoaded = true;
 
                 if (changed) {
+                    // Only on a change: this runs every round, and GAP_WEIGHT/GAP_MIN_LEAD are
+                    // legitimately absent until the site has synced them.
+                    foreach (var name in PointsFormula.Defaults.Keys) {
+                        if (!values.ContainsKey(name)) {
+                            Console.WriteLine($"[WARN] OSBase[{ModuleName}] points_formula ({source}) has no row for {name} -- using the default {PointsFormula.Defaults[name].ToString(CultureInfo.InvariantCulture)}.");
+                        }
+                    }
+
                     Console.WriteLine($"[INFO] OSBase[{ModuleName}] points_formula ({source}): " +
                         string.Join(" ", formula.Values.Select(kv => $"{kv.Key}={kv.Value.ToString(CultureInfo.InvariantCulture)}")));
                 }
@@ -1192,7 +1255,8 @@ public class EloRating : ModuleBase {
                 new MySqlParameter("@season", season)
             );
 
-            var places = new Dictionary<ulong, int>();
+            var board = new Dictionary<ulong, (int Place, decimal Points)>();
+            decimal leaderPoints = 0m;
             if (ok) {
                 int place = 0;
                 int rank = 0;
@@ -1200,39 +1264,67 @@ public class EloRating : ModuleBase {
                 foreach (DataRow row in table.Rows) {
                     rank++;
                     decimal points = Convert.ToDecimal(row["points"]);
+                    if (rank == 1) {
+                        leaderPoints = points;
+                    }
                     if (previous == null || points != previous.Value) {
                         place = rank;
                         previous = points;
                     }
 
                     if (TryGetUInt64(row["steamid64"], out ulong steamId64)) {
-                        places[steamId64] = place;
+                        board[steamId64] = (place, points);
                     }
                 }
             }
 
             Server.NextFrame(() => {
                 if (!ok) {
-                    Console.WriteLine($"[ERROR] OSBase[{ModuleName}] placement snapshot failed ({source}); keeping the previous snapshot ({placeAtMapStart.Count} players, N={boardSizeAtMapStart}).");
+                    Console.WriteLine($"[ERROR] OSBase[{ModuleName}] placement snapshot failed ({source}); keeping the previous snapshot ({boardAtMapStart.Count} players, N={boardSizeAtMapStart}).");
                     return;
                 }
 
-                placeAtMapStart.Clear();
-                foreach (var kv in places) {
-                    placeAtMapStart[kv.Key] = kv.Value;
+                boardAtMapStart.Clear();
+                foreach (var kv in board) {
+                    boardAtMapStart[kv.Key] = kv.Value;
                 }
-                boardSizeAtMapStart = places.Count;
+                boardSizeAtMapStart = board.Count;
+                leaderPointsAtMapStart = leaderPoints;
                 placementSeason = season;
-                Console.WriteLine($"[INFO] OSBase[{ModuleName}] placement snapshot ({source}): season={season} N={boardSizeAtMapStart}");
+                Console.WriteLine($"[INFO] OSBase[{ModuleName}] placement snapshot ({source}): season={season} N={boardSizeAtMapStart} leader={leaderPointsAtMapStart.ToString(CultureInfo.InvariantCulture)}");
             });
         });
     }
 
-    private int PlaceOf(ulong steamId64) {
-        return placeAtMapStart.TryGetValue(steamId64, out int place) ? place : boardSizeAtMapStart + 1;
+    // Both sides' standing for one duel. No row = place N + 1 with START_POINTS, which is what
+    // the row will be created with. A snapshot from another season counts as an empty board: a
+    // map that runs across the quarter boundary must not price new-season kills against last
+    // season's final standings.
+    private PointsFormula.Standing StandingOf(ulong attacker, ulong victim, string season) {
+        bool current = placementSeason == season;
+        int size = current ? boardSizeAtMapStart : 0;
+        decimal start = (decimal)formula.StartPoints;
+
+        (int Place, decimal Points) Of(ulong id) =>
+            current && boardAtMapStart.TryGetValue(id, out var row) ? row : (size + 1, start);
+
+        var a = Of(attacker);
+        var v = Of(victim);
+        PointsFormula.PointsAtStart? points = RatingRules.IsStretched(season)
+            ? new PointsFormula.PointsAtStart(a.Points, v.Points, size > 0 ? leaderPointsAtMapStart : start)
+            : null;
+        return new PointsFormula.Standing(a.Place, v.Place, size, points);
     }
 
     // ----- rating seed: synchronous, once per (player, season), only on the kill path that needs it -----
+
+    private decimal StartRatingFor(string season) =>
+        RatingRules.IsStretched(season) ? RatingRules.StretchedStart : startRating;
+
+    private int KFor(int matches, string season) =>
+        RatingRules.IsStretched(season)
+            ? RatingRules.StretchedK(matches, provisionalMatches, kEstablishedFromMatches, kProvisional, kSettling, kEstablished)
+            : matches < provisionalMatches ? kFactorProvisional : kFactor;
 
     private void SeedRating(ulong steamId64, string season) {
         var key = (steamId64, season);
@@ -1251,12 +1343,12 @@ public class EloRating : ModuleBase {
                 liveRating[key] = Convert.ToDecimal(table.Rows[0]["rating"]);
                 liveMatches[key] = Convert.ToInt32(table.Rows[0]["matches"]);
             } else {
-                liveRating[key] = startRating;
+                liveRating[key] = StartRatingFor(season);
                 liveMatches[key] = 0;
             }
         } catch (Exception e) {
             Console.WriteLine($"[ERROR] OSBase[{ModuleName}] failed seeding rating for {steamId64}/{season}: {e.Message}");
-            liveRating[key] = startRating;
+            liveRating[key] = StartRatingFor(season);
             liveMatches[key] = 0;
         }
     }
@@ -1288,7 +1380,8 @@ public class EloRating : ModuleBase {
     }
 
     private (decimal Rating, int Matches)? PreviousSeasonFinal(ulong steamId64, string season) {
-        if (previousSeasonRating.TryGetValue(steamId64, out var cached)) {
+        var key = (steamId64, season);
+        if (previousSeasonRating.TryGetValue(key, out var cached)) {
             return cached;
         }
 
@@ -1303,14 +1396,16 @@ public class EloRating : ModuleBase {
                 );
 
                 if (table.Rows.Count > 0) {
-                    result = (Convert.ToDecimal(table.Rows[0]["rating"]), Convert.ToInt32(table.Rows[0]["matches"]));
+                    // On THIS season's scale: 2026Q4 finals are stored on the old one.
+                    decimal stored = Convert.ToDecimal(table.Rows[0]["rating"]);
+                    result = (RatingRules.Convert(stored, previous, season), Convert.ToInt32(table.Rows[0]["matches"]));
                 }
             } catch (Exception e) {
                 Console.WriteLine($"[ERROR] OSBase[{ModuleName}] failed reading {previous} rating for {steamId64}: {e.Message}");
             }
         }
 
-        previousSeasonRating[steamId64] = result;
+        previousSeasonRating[key] = result;
         return result;
     }
 
@@ -1512,6 +1607,7 @@ public class EloRating : ModuleBase {
             AttackerPlace = result.AttackerPlace,
             VictimPlace = result.VictimPlace,
             BoardSize = result.BoardSize,
+            PointsAtStart = result.PointsAtStart,
             RoundNo = RoundNo,
             AttackerInAir = eventInfo.Attackerinair,
             AttackerInWater = attackerInWater
@@ -1519,8 +1615,8 @@ public class EloRating : ModuleBase {
 
         AddPoints(attackerSteamId64, attackerName, season, result.AttackerPointsDelta);
         AddPoints(victimSteamId64, victimName, season, result.VictimPointsDelta);
-        SetPendingRating(attackerSteamId64, season, attackerName, liveRating[(attackerSteamId64, season)]);
-        SetPendingRating(victimSteamId64, season, victimName, liveRating[(victimSteamId64, season)]);
+        SetPendingRating(attackerSteamId64, season, attackerName, result.AttackerDelta);
+        SetPendingRating(victimSteamId64, season, victimName, result.VictimDelta);
 
         var pairKey = (attackerSteamId64, victimSteamId64);
         var pair = roundKillPoints.GetValueOrDefault(pairKey);
@@ -1550,6 +1646,7 @@ public class EloRating : ModuleBase {
         public int AttackerPlace { get; init; }
         public int VictimPlace { get; init; }
         public int BoardSize { get; init; }
+        public PointsFormula.PointsAtStart? PointsAtStart { get; init; }
         public double WeaponWeight { get; init; }
         public string Weapon { get; init; } = "";
     }
@@ -1581,11 +1678,11 @@ public class EloRating : ModuleBase {
         // ~3 rating out of nothing. The expected-score curve stays double (Math.Pow has no
         // decimal overload, and this value is transient -- only the delta added to
         // liveRating needs to be exact).
-        double expectedAttacker = 1.0 / (1.0 + Math.Pow(10.0, (double)(victimRating - attackerRating) / 400.0));
+        double expectedAttacker = RatingRules.Expected((double)attackerRating, (double)victimRating, RatingRules.Scale(season));
         double expectedVictim = 1.0 - expectedAttacker;
 
-        int kAttacker = attackerMatches < provisionalMatches ? kFactorProvisional : kFactor;
-        int kVictim = victimMatches < provisionalMatches ? kFactorProvisional : kFactor;
+        int kAttacker = KFor(attackerMatches, season);
+        int kVictim = KFor(victimMatches, season);
 
         // Rounded to 4 decimals, not 0 (found 2026-08-04): rounding to an int before
         // accumulating floors small deltas to 0 and discards real skill signal.
@@ -1603,17 +1700,15 @@ public class EloRating : ModuleBase {
         // WARMUP_KILLS of the season pay flat EVEN regardless. The death costs the victim
         // DEATH_SHARE of the attacker's placement base, clipped to their balance, and the
         // clipped value is what gets written.
-        int attackerPlace = PlaceOf(kill.AttackerSteamId64);
-        int victimPlace = PlaceOf(kill.VictimSteamId64);
-        int boardSize = boardSizeAtMapStart;
+        var standing = StandingOf(kill.AttackerSteamId64, kill.VictimSteamId64, season);
         int attackerKillsBefore = liveKills[attackerKey];
         int victimKillsBefore = liveKills[victimKey];
         double surprise = 1.0 - expectedAttacker;
         double weaponWeight = ResolveWeaponWeight(kill.Weapon);
 
-        decimal killPoints = formula.KillPoints(attackerPlace, victimPlace, boardSize, surprise, weaponWeight, kill.Headshot, attackerKillsBefore);
+        decimal killPoints = formula.KillPoints(standing, surprise, weaponWeight, kill.Headshot, attackerKillsBefore);
         decimal victimBalance = livePoints.GetValueOrDefault(victimKey, (decimal)formula.StartPoints);
-        decimal deathLoss = formula.DeathLoss(attackerPlace, victimPlace, boardSize, attackerKillsBefore, victimKillsBefore, victimBalance);
+        decimal deathLoss = formula.DeathLoss(standing, attackerKillsBefore, victimKillsBefore, victimBalance);
 
         liveKills[attackerKey] = attackerKillsBefore + 1;
 
@@ -1624,9 +1719,10 @@ public class EloRating : ModuleBase {
             VictimDelta = victimDelta,
             AttackerPointsDelta = killPoints,
             VictimPointsDelta = -deathLoss,
-            AttackerPlace = attackerPlace,
-            VictimPlace = victimPlace,
-            BoardSize = boardSize,
+            AttackerPlace = standing.AttackerPlace,
+            VictimPlace = standing.VictimPlace,
+            BoardSize = standing.BoardSize,
+            PointsAtStart = standing.Points,
             WeaponWeight = weaponWeight,
             Weapon = kill.Weapon
         };
@@ -1734,7 +1830,7 @@ public class EloRating : ModuleBase {
         return true;
     }
 
-    private void SetPendingRating(ulong steamId64, string season, string name, decimal rating) {
+    private void SetPendingRating(ulong steamId64, string season, string name, decimal delta) {
         var key = (steamId64, season);
         if (!pendingRatings.TryGetValue(key, out var pending)) {
             pending = new PendingRating();
@@ -1742,7 +1838,7 @@ public class EloRating : ModuleBase {
         }
 
         pending.Name = name;
-        pending.Rating = rating;
+        pending.RatingDelta += delta;
         pending.MatchesDelta += 1;
     }
 
@@ -1786,11 +1882,11 @@ public class EloRating : ModuleBase {
                 writes.Add(($"INTO {KillEventTable} (match_id, stamp, mapname, attacker, attackerid64, attacker_rating_before, attacker_delta, " +
                     "attacker_points_delta, victim, victimid64, victim_rating_before, victim_delta, weapon, headshot, " +
                     "victim_active_weapon, victim_best_weapon, victim_points_delta, attacker_place, victim_place, board_size, " +
-                    "round_no, attacker_in_air, attacker_in_water) " +
+                    "round_no, attacker_in_air, attacker_in_water, attacker_points_at_start, victim_points_at_start, leader_points_at_start) " +
                     "VALUES (@match_id, NOW(), @mapname, @attacker, @attackerid64, @attacker_rb, @attacker_delta, " +
                     "@attacker_points_delta, @victim, @victimid64, @victim_rb, @victim_delta, @weapon, @headshot, " +
                     "@victim_active_weapon, @victim_best_weapon, @victim_points_delta, @attacker_place, @victim_place, @board_size, " +
-                    "@round_no, @attacker_in_air, @attacker_in_water)",
+                    "@round_no, @attacker_in_air, @attacker_in_water, @attacker_points_start, @victim_points_start, @leader_points_start)",
                     new MySqlParameter[] {
                         new("@match_id", (object?)kill.MatchId ?? DBNull.Value),
                         new("@mapname", kill.MapName),
@@ -1813,22 +1909,28 @@ public class EloRating : ModuleBase {
                         new("@board_size", kill.BoardSize),
                         new("@round_no", kill.RoundNo),
                         new("@attacker_in_air", kill.AttackerInAir.HasValue ? (kill.AttackerInAir.Value ? 1 : 0) : DBNull.Value),
-                        new("@attacker_in_water", kill.AttackerInWater.HasValue ? (kill.AttackerInWater.Value ? 1 : 0) : DBNull.Value)
+                        new("@attacker_in_water", kill.AttackerInWater.HasValue ? (kill.AttackerInWater.Value ? 1 : 0) : DBNull.Value),
+                        new("@attacker_points_start", (object?)kill.PointsAtStart?.Attacker ?? DBNull.Value),
+                        new("@victim_points_start", (object?)kill.PointsAtStart?.Victim ?? DBNull.Value),
+                        new("@leader_points_start", (object?)kill.PointsAtStart?.Leader ?? DBNull.Value)
                     }));
             }
 
+            // Same shape as the points below: insert = start + delta, duplicate = += delta. Two
+            // servers can both have moved this player since either of them last read the row.
             foreach (var kv in ratingBatch) {
                 var (steamId64, season) = kv.Key;
                 var pending = kv.Value;
 
                 writes.Add(($"INTO {RatingTable} (steamid64, season, name, rating, matches, updated_at) " +
-                    "VALUES (@steamid64, @season, @name, @rating, @matches, NOW()) " +
-                    "ON DUPLICATE KEY UPDATE name=@name, rating=@rating, matches=matches+@matches, updated_at=NOW()",
+                    "VALUES (@steamid64, @season, @name, @start + @delta, @matches, NOW()) " +
+                    "ON DUPLICATE KEY UPDATE name=@name, rating=rating+@delta, matches=matches+@matches, updated_at=NOW()",
                     new MySqlParameter[] {
                         new("@steamid64", steamId64.ToString()),
                         new("@season", season),
                         new("@name", pending.Name),
-                        new("@rating", pending.Rating),
+                        new("@start", StartRatingFor(season)),
+                        new("@delta", pending.RatingDelta),
                         new("@matches", pending.MatchesDelta)
                     }));
             }
@@ -1907,22 +2009,61 @@ public class EloRating : ModuleBase {
                 } else {
                     Console.WriteLine($"[DEBUG] OSBase[{ModuleName}] flushed pending DB writes ({source}): kills={killBatch.Count}, ratingRows={ratingBatch.Count}, pointsRows={pointsBatch.Count}, bonusRows={bonusBatch.Count}");
                 }
+
+                EvictStale();
             });
         });
     }
 
-    // A newer pending entry for the same player (from kills that happened after this
-    // flush started) already carries the freshest rating -- only the retried match count
-    // needs folding back in, never the rating itself.
+    // Both fields are deltas, so a batch that failed simply adds back onto whatever has been
+    // scored since.
     private void MergePendingRating((ulong SteamId64, string Season) key, PendingRating rating) {
         if (pendingRatings.TryGetValue(key, out var existing)) {
+            existing.RatingDelta += rating.RatingDelta;
             existing.MatchesDelta += rating.MatchesDelta;
         } else {
             pendingRatings[key] = rating;
         }
     }
 
+    // Another server may have scored these players since this one last read them. Drops only
+    // entries with nothing unwritten: re-reading before our own deltas have landed would lose
+    // them from the cache. Whoever is skipped stays marked and goes after the next flush.
+    private void EvictStale() {
+        if (flushInProgress || staleIds.Count == 0) {
+            return;
+        }
+
+        var unwritten = pendingRatings.Keys.Concat(pendingPoints.Keys).Select(k => k.SteamId64).ToHashSet();
+        var evict = staleIds.Where(id => !unwritten.Contains(id)).ToHashSet();
+
+        foreach (var key in liveRating.Keys.Where(k => evict.Contains(k.SteamId64)).ToList()) {
+            liveRating.Remove(key);
+            liveMatches.Remove(key);
+        }
+        foreach (var key in liveKills.Keys.Where(k => evict.Contains(k.SteamId64)).ToList()) {
+            liveKills.Remove(key);
+        }
+        foreach (var key in livePoints.Keys.Where(k => evict.Contains(k.SteamId64)).ToList()) {
+            livePoints.Remove(key);
+        }
+
+        staleIds.ExceptWith(evict);
+    }
+
+    private void MarkAllStale() {
+        staleIds.UnionWith(liveRating.Keys.Concat(liveKills.Keys).Concat(livePoints.Keys).Select(k => k.SteamId64));
+    }
+
     // ----- round / map hooks -----
+
+    private HookResult OnPlayerConnectFull(EventPlayerConnectFull e) {
+        if (isActive && IsRealPlayer(e.Userid)) {
+            staleIds.Add(e.Userid!.SteamID);
+            EvictStale();
+        }
+        return HookResult.Continue;
+    }
 
     private void OnMapStart(string mapName) {
         if (!isActive) {
@@ -1932,6 +2073,9 @@ public class EloRating : ModuleBase {
         pendingFlushTimer?.Kill();
         pendingFlushTimer = null;
         FlushPendingWrites("MapStart");
+        // Runs now if nothing was waiting to be written, otherwise when that flush completes.
+        MarkAllStale();
+        EvictStale();
         RefreshMatchWindow("MapStart");
         RefreshPointsFormula("MapStart");
         // Order section 3: the board is read once here and held for the whole map. Runs after
